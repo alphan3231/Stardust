@@ -600,7 +600,7 @@ fn pair_products(lo: &[i16], hi: &[i16], out: &mut [u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn random_net() -> Network {
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(king_slot(&board, Color::Black), 6 * 4 + 1); // b2 is b7 from Black's side
     }
 
-    fn random_nova() -> Network {
+    pub(crate) fn random_nova() -> Network {
         let mut rng = Rng(5);
         let mut i16s = |n: usize, m: usize| -> Vec<i16> {
             (0..n).map(|_| rng.below(2 * m) as i16 - m as i16 + m as i16 / 2).collect()

@@ -179,6 +179,54 @@ fn position(board: &Board, score: i32, result: f32) -> Option<Position> {
     Some(p)
 }
 
+/// Weight of the second output's loss, which learns the first one's error.
+const U: f32 = 0.05;
+
+/// Loss of one position for score `x` and uncertainty `u`, both in network
+/// units: the same as `kaggle/train_gpu.py`.
+fn loss(x: f32, u: f32, p: &Position) -> f32 {
+    let target = 0.9 * sigmoid(p.score) + 0.1 * p.result;
+    let error = (x - p.score).abs().min(1.0);
+    (sigmoid(x) - target).powi(2) + U * (u - error).powi(2)
+}
+
+/// The board a record describes, with the side to move as White. It may be
+/// flipped or mirrored, but each side's view is the same as in the original
+/// position, so a network scores both alike.
+fn board_of(p: &Position) -> Option<Board> {
+    let mut grid = [None; 64];
+    for (n, sq) in Squares(p.squares).enumerate() {
+        let piece = (p.pieces[n / 2] >> (4 * (n % 2)) & 15) as usize;
+        if piece >= 12 {
+            return None;
+        }
+        let letter = Kind::ALL[piece % 6].letter();
+        grid[sq.idx()] = Some(if piece < 6 { letter.to_ascii_uppercase() } else { letter });
+    }
+    let mut fen = String::new();
+    for rank in (0..8).rev() {
+        let mut empty = 0;
+        for file in 0..8 {
+            match grid[rank * 8 + file] {
+                Some(c) => {
+                    if empty > 0 {
+                        fen.push_str(&empty.to_string());
+                        empty = 0;
+                    }
+                    fen.push(c);
+                }
+                None => empty += 1,
+            }
+        }
+        if empty > 0 {
+            fen.push_str(&empty.to_string());
+        }
+        fen.push(if rank > 0 { '/' } else { ' ' });
+    }
+    fen.push_str("w - - 0 1");
+    Board::from_fen(&fen).ok()
+}
+
 /// Weights in one vector: features, feature biases, then for each bucket the
 /// output weights and the output biases.
 struct FloatNet {
@@ -221,7 +269,6 @@ impl FloatNet {
         let guess = sigmoid(x);
         // The second output learns how wrong the first one is.
         let error = (x - p.score).abs().min(1.0);
-        const U: f32 = 0.05;
         let d = [2.0 * (guess - target) * guess * (1.0 - guess), 2.0 * U * (u - error)];
         for o in 0..2 {
             g[out + 4 * h + o] += d[o];
@@ -244,7 +291,7 @@ impl FloatNet {
                 g[start..start + h].iter_mut().zip(&back).for_each(|(a, b)| *a += b);
             }
         }
-        (guess - target).powi(2) + U * (u - error).powi(2)
+        loss(x, u, p)
     }
 
     fn quantize(&self) -> Network {
@@ -360,16 +407,11 @@ pub fn convert(input: &str, output: &str) -> Result<(), String> {
 
 /// Loss of a saved network on the first positions of a binary file, measured
 /// the way `train-nnue` measures it. Checks networks trained elsewhere.
+/// Nova networks are scored by the engine's own evaluation, so their loss
+/// includes the rounding of the quantised network; positions that do not make
+/// a legal board are left out.
 pub fn nnue_loss(net: &str, data: &str, count: usize, threads: usize) -> Result<f32, String> {
     let q = Network::load(net)?;
-    let (h, kings) = (q.hidden, q.kings);
-    let mut w = Vec::with_capacity(FloatNet::size(h, &kings));
-    w.extend(q.feature_weights.iter().chain(&q.feature_biases).map(|&x| x as f32 / QA as f32));
-    for b in 0..BUCKETS {
-        w.extend(q.output_weights[b * 4 * h..][..4 * h].iter().map(|&x| x as f32 / QB as f32));
-        w.extend(q.output_biases[b * 2..][..2].iter().map(|&x| x as f32 / (QA * QB) as f32));
-    }
-    let net = FloatNet { h, kings, w };
     let mut file = std::fs::File::open(data).map_err(|e| format!("{data}: {e}"))?;
     let mut bytes = vec![0; count * RECORD];
     let n = read_full(&mut file, &mut bytes).map_err(|e| format!("{data}: {e}"))? / RECORD;
@@ -378,6 +420,25 @@ pub fn nnue_loss(net: &str, data: &str, count: usize, threads: usize) -> Result<
     }
     let test: Vec<Position> =
         bytes[..n * RECORD].as_chunks::<RECORD>().0.iter().map(|b| read_record(&b[..])).collect();
+    if q.head.is_some() {
+        let test: Vec<_> = test.into_iter().filter_map(|p| Some((board_of(&p)?, p))).collect();
+        if test.is_empty() {
+            return Err("no positions".into());
+        }
+        let (_, loss) = batch_gradient(&test, 0, threads, |(board, p), _| {
+            let e = q.evaluate(&q.refresh(board), board);
+            loss(e.score as f32 / SCALE as f32, e.uncertainty as f32 / SCALE as f32, p)
+        });
+        return Ok(loss);
+    }
+    let (h, kings) = (q.hidden, q.kings);
+    let mut w = Vec::with_capacity(FloatNet::size(h, &kings));
+    w.extend(q.feature_weights.iter().chain(&q.feature_biases).map(|&x| x as f32 / QA as f32));
+    for b in 0..BUCKETS {
+        w.extend(q.output_weights[b * 4 * h..][..4 * h].iter().map(|&x| x as f32 / QB as f32));
+        w.extend(q.output_biases[b * 2..][..2].iter().map(|&x| x as f32 / (QA * QB) as f32));
+    }
+    let net = FloatNet { h, kings, w };
     let size = FloatNet::size(h, &kings);
     let (_, loss) = batch_gradient(&test, size, threads, |p, g| net.gradient(p, g));
     Ok(loss)
@@ -540,5 +601,51 @@ mod tests {
         // The uncertainty target is a constant by design, so keep it saturated.
         let p = Position { score: 9.0, ..p };
         check(&w, |w, g| FloatNet { h, kings, w: w.to_vec() }.gradient(&p, g), 1);
+    }
+
+    /// Positions with either side to move and kings on both halves of the board.
+    const NOVA_FENS: [&str; 5] = [
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "6k1/5ppp/8/8/3q4/8/PPP5/1K1Q4 b - - 0 1",
+        "1k6/8/8/8/8/8/5p2/6K1 w - - 0 1",
+        "8/8/4k3/8/8/8/4K3/7R b - - 0 1",
+    ];
+
+    #[test]
+    fn records_rebuild_boards_that_score_the_same() {
+        let net = crate::nnue::tests::random_nova();
+        for fen in NOVA_FENS {
+            let board = Board::from_fen(fen).unwrap();
+            let rebuilt = board_of(&read_record(&record(&board, 0, 0.5).unwrap())).unwrap();
+            assert_eq!(
+                net.evaluate(&net.refresh(&rebuilt), &rebuilt),
+                net.evaluate(&net.refresh(&board), &board),
+                "{fen}"
+            );
+        }
+    }
+
+    #[test]
+    fn nnue_loss_scores_nova_networks() {
+        let net = crate::nnue::tests::random_nova();
+        let dir = std::env::temp_dir().join(format!("stardust-nova-loss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (net_path, data_path) = (dir.join("nova.nnue"), dir.join("data.bin"));
+        std::fs::write(&net_path, net.to_bytes()).unwrap();
+        let (mut data, mut want) = (Vec::new(), 0.0);
+        for (i, fen) in NOVA_FENS.into_iter().enumerate() {
+            let board = Board::from_fen(fen).unwrap();
+            let r = record(&board, 100 * i as i32 - 200, i as f32 % 3.0 / 2.0).unwrap();
+            data.extend(r);
+            let e = net.evaluate(&net.refresh(&board), &board);
+            want += loss(e.score as f32 / 400.0, e.uncertainty as f32 / 400.0, &read_record(&r));
+        }
+        std::fs::write(&data_path, data).unwrap();
+        let got =
+            nnue_loss(net_path.to_str().unwrap(), data_path.to_str().unwrap(), 100, 2).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = want / NOVA_FENS.len() as f32;
+        assert!((got - want).abs() < 1e-6, "{got} != {want}");
     }
 }
